@@ -21,6 +21,14 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from .audit_ast import (
+    AuditContext,
+    KNOWN_AST_RULE_IDS,
+    KNOWN_META_RULE_IDS,
+    evaluate_object_meta_rules,
+    evaluate_verb_ast_rules,
+    evaluate_verb_meta_rules,
+)
 from .database import MooDatabase, MooObject
 from .enums import ObjectFlags
 from .inspection import (
@@ -88,18 +96,19 @@ def load_rules(path: str | Path) -> dict[str, Any]:
 
 
 def validate_rules(raw: Mapping[str, Any]) -> dict[str, Any]:
-    """Validate a declarative audit rules mapping (schema version 1)."""
+    """Validate a declarative audit rules mapping (schema version 1 or 2)."""
     if not isinstance(raw, Mapping):
         raise AuditRuleError("rules document must be a JSON object")
     version = raw.get("version", 1)
-    if version != 1:
-        raise AuditRuleError(f"unsupported rules version {version!r}; expected 1")
+    if version not in (1, 2):
+        raise AuditRuleError(f"unsupported rules version {version!r}; expected 1 or 2")
 
     allowed_top = {
         "version", "name", "description", "min_doc_lines", "min_duplicate_lines",
         "test_verb_prefixes", "test_object_substrings", "author_groups",
         "wizard_mutators", "wizard_guards",
         "line_rules", "verb_rules", "boundary_rules", "object_rules",
+        "config", "ast_rules", "meta_rules", "autofixes",
     }
     extra = set(raw.keys()) - allowed_top
     if extra:
@@ -108,7 +117,7 @@ def validate_rules(raw: Mapping[str, Any]) -> dict[str, Any]:
     rules: dict[str, Any] = dict(raw)
     seen_ids: set[str] = set()
 
-    for section in ("line_rules", "verb_rules", "boundary_rules", "object_rules"):
+    for section in ("line_rules", "verb_rules", "boundary_rules", "object_rules", "ast_rules", "meta_rules"):
         items = rules.get(section, [])
         if not isinstance(items, list):
             raise AuditRuleError(f"{section} must be a list")
@@ -122,6 +131,10 @@ def validate_rules(raw: Mapping[str, Any]) -> dict[str, Any]:
                 raise AuditRuleError(f"duplicate or reserved rule id: {rid!r}")
             seen_ids.add(rid)
             _validate_section_rule(section, item)
+
+    for map_key in ("config", "autofixes"):
+        if map_key in rules and not isinstance(rules[map_key], Mapping):
+            raise AuditRuleError(f"{map_key} must be an object")
 
     for idx, ag in enumerate(rules.get("author_groups", [])):
         if not isinstance(ag, Mapping) or not isinstance(ag.get("pattern"), str) or not isinstance(ag.get("label"), str):
@@ -173,6 +186,22 @@ def _validate_section_rule(section: str, item: Mapping[str, Any]) -> None:
     elif section == "object_rules":
         if item.get("states") is not None and not isinstance(item["states"], list):
             raise AuditRuleError(f"object_rule {rid!r}: states must be a list")
+    elif section == "ast_rules":
+        if rid not in KNOWN_AST_RULE_IDS:
+            raise AuditRuleError(f"unknown ast_rule id: {rid!r}")
+        if item.get("severity", "warn") not in ("error", "warn", "info", "metric"):
+            raise AuditRuleError(f"ast_rule {rid!r}: invalid severity {item.get('severity')!r}")
+        if item.get("scope", "all") not in ("prod", "test", "all"):
+            raise AuditRuleError(f"ast_rule {rid!r}: scope must be prod, test, or all")
+        if "surfaces" in item and not isinstance(item["surfaces"], list):
+            raise AuditRuleError(f"ast_rule {rid!r}: surfaces must be a list")
+    elif section == "meta_rules":
+        if rid not in KNOWN_META_RULE_IDS:
+            raise AuditRuleError(f"unknown meta_rule id: {rid!r}")
+        if item.get("severity", "warn") not in ("error", "warn", "info", "metric"):
+            raise AuditRuleError(f"meta_rule {rid!r}: invalid severity {item.get('severity')!r}")
+        if "surfaces" in item and not isinstance(item["surfaces"], list):
+            raise AuditRuleError(f"meta_rule {rid!r}: surfaces must be a list")
 
 
 def parse_last_modified(code: Sequence[str]) -> tuple[str | None, int | None, dt.date | None]:
@@ -293,6 +322,14 @@ def _resolve_boundary_objects(db: MooDatabase, refs: Sequence[str]) -> set[int]:
     return resolved
 
 
+_SEVERITY_ALLOW: dict[str | None, frozenset[str]] = {
+    None: frozenset({"error", "warn", "info", "metric"}),
+    "info": frozenset({"error", "warn", "info", "metric"}),
+    "warn": frozenset({"error", "warn"}),
+    "error": frozenset({"error"}),
+}
+
+
 def audit_database(
     new_db: MooDatabase,
     old_db: MooDatabase | None = None,
@@ -305,10 +342,14 @@ def audit_database(
     author: str | None = None,
     since: dt.date | None = None,
     checks: Sequence[str] | None = None,
+    severity: str | None = None,
     doc_lines: int | None = None,
 ) -> dict[str, Any]:
     """Run universal MOO checks plus any declarative rules over a dump or diff."""
     cfg = validate_rules(rules) if rules is not None else {"version": 1}
+    if severity not in _SEVERITY_ALLOW:
+        raise AuditRuleError(f"invalid severity filter: {severity!r}")
+    allowed_severities = _SEVERITY_ALLOW[severity]
 
     min_doc_lines = doc_lines if doc_lines is not None else int(cfg.get("min_doc_lines", 3))
     min_dup_lines = int(cfg.get("min_duplicate_lines", 5))
@@ -330,6 +371,8 @@ def audit_database(
         + list(cfg.get("verb_rules", []))
         + list(cfg.get("boundary_rules", []))
         + list(cfg.get("object_rules", []))
+        + list(cfg.get("ast_rules", []))
+        + list(cfg.get("meta_rules", []))
     )
     decl_ids = {r["id"] for r in all_decl_rules}
     decl_categories = {r.get("category", "custom") for r in all_decl_rules}
@@ -409,6 +452,53 @@ def audit_database(
             "spec": r,
             "items": [],
         })
+
+    ast_rules_map: dict[str, dict[str, Any]] = {}
+    for r in cfg.get("ast_rules", []):
+        if not _rule_enabled(r):
+            continue
+        if "moodb" not in r.get("surfaces", ["moodb", "mcp"]):
+            continue
+        if r.get("severity", "warn") not in allowed_severities:
+            continue
+        ast_rules_map[r["id"]] = {
+            "spec": r,
+            "items": [],
+            "distinct_verbs": set(),
+        }
+
+    meta_rules_map: dict[str, dict[str, Any]] = {}
+    for r in cfg.get("meta_rules", []):
+        if not _rule_enabled(r):
+            continue
+        if "moodb" not in r.get("surfaces", ["moodb", "mcp"]):
+            continue
+        if r.get("severity", "warn") not in allowed_severities:
+            continue
+        meta_rules_map[r["id"]] = {
+            "spec": r,
+            "items": [],
+        }
+
+    enabled_ast_ids = set(ast_rules_map.keys())
+    enabled_meta_ids = set(meta_rules_map.keys())
+    ast_ctx: AuditContext | None = None
+    if enabled_ast_ids or enabled_meta_ids:
+        need_ancestry = bool(
+            enabled_ast_ids & {"room-desc-missing-pass", "mcp-tool-no-perms", "mcp-tool-doc-hygiene"}
+            or enabled_meta_ids & {"feature-cmd-missing-x-flag", "capability-contract-drift", "waif-prop-clone-reset"}
+        )
+        need_caps = bool(
+            enabled_ast_ids & {"isa-instead-of-capability"}
+            or enabled_meta_ids & {"capability-contract-drift"}
+        )
+        ast_ctx = AuditContext.from_database(
+            new_db,
+            cfg,
+            need_ancestry=need_ancestry,
+            need_caps=need_caps,
+            min_doc_lines=min_doc_lines,
+        )
 
     new_names = dollar_names(new_db)
     old_names = dollar_names(old_db) if old_db is not None else None
@@ -600,6 +690,49 @@ def audit_database(
                         "change": change.kind, "doc_lines": dl, "author": author_raw,
                     })
 
+            # AST & verb-metadata rules (v2 unified ruleset)
+            if ast_ctx is not None:
+                if enabled_ast_ids and code:
+                    for hit in evaluate_verb_ast_rules(
+                        code,
+                        verb_name=verb.name,
+                        vargs=vargs,
+                        vperms_bits=verb.perms,
+                        is_wizard_verb=owner_id in wizard_ids,
+                        is_test=test_v,
+                        oid=entry.num,
+                        ctx=ast_ctx,
+                        enabled_ids=enabled_ast_ids,
+                    ):
+                        rid = hit["rule"]
+                        bucket_r = ast_rules_map[rid]
+                        bucket_r["distinct_verbs"].add((entry.num, vlabel))
+                        bucket_r["items"].append({
+                            "object": entry.num,
+                            "ref": obj_ref,
+                            "name": obj_name,
+                            "verb": vlabel,
+                            "index": vindex,
+                            "lineno": hit["lineno"],
+                            "author": author_raw,
+                            "detail": hit["detail"],
+                            "line": hit["line"],
+                        })
+                if enabled_meta_ids:
+                    for hit in evaluate_verb_meta_rules(verb, obj, ast_ctx, enabled_meta_ids):
+                        rid = hit["rule"]
+                        meta_rules_map[rid]["items"].append({
+                            "object": entry.num,
+                            "ref": obj_ref,
+                            "name": obj_name,
+                            "verb": vlabel,
+                            "index": vindex,
+                            "lineno": hit["lineno"],
+                            "author": author_raw,
+                            "detail": hit["detail"],
+                            "line": hit["line"],
+                        })
+
             # Line-level built-ins & declarative line/boundary rules over newly added/replaced lines
             for lineno in added_nums:
                 raw_ln = code[lineno - 1]
@@ -683,6 +816,18 @@ def audit_database(
                     object_rules, obj, entry.state, mode, expanded_ids is not None,
                     added_on_obj, new_db, new_names,
                 )
+
+            # Object/property metadata rules (v2 unified ruleset)
+            if ast_ctx is not None and enabled_meta_ids:
+                for hit in evaluate_object_meta_rules(obj, ast_ctx, enabled_meta_ids):
+                    rid = hit["rule"]
+                    meta_rules_map[rid]["items"].append({
+                        "object": entry.num,
+                        "ref": obj_ref,
+                        "name": obj_name,
+                        "target": hit["target"],
+                        "detail": hit["detail"],
+                    })
 
     duplicates = [
         {"count": len(locs), "first_line": sig.splitlines()[0], "locations": locs}
@@ -787,6 +932,33 @@ def audit_database(
             "description": spec.get("description", ""),
             "count": len(orule["items"]),
             "items": orule["items"],
+        })
+    for rid, arule in ast_rules_map.items():
+        spec = arule["spec"]
+        custom_out.append({
+            "id": rid,
+            "kind": "ast_rule",
+            "category": spec.get("category", "ast"),
+            "severity": spec.get("severity", "warn"),
+            "autofix": spec.get("autofix"),
+            "mode": "metric" if spec.get("severity") == "metric" else "finding",
+            "description": spec.get("description", ""),
+            "count": len(arule["items"]),
+            "distinct_verbs": len(arule["distinct_verbs"]),
+            "items": arule["items"],
+        })
+    for rid, mrule in meta_rules_map.items():
+        spec = mrule["spec"]
+        custom_out.append({
+            "id": rid,
+            "kind": "meta_rule",
+            "category": spec.get("category", "meta"),
+            "severity": spec.get("severity", "warn"),
+            "autofix": spec.get("autofix"),
+            "mode": "finding",
+            "description": spec.get("description", ""),
+            "count": len(mrule["items"]),
+            "items": mrule["items"],
         })
 
     return {
@@ -1009,5 +1181,23 @@ def format_audit_text(report: dict[str, Any], *, limit: int = 20) -> str:
                     f"  #{r['object']} {r['ref']} \"{r['name']}\" owner={r['owner']} "
                     f"f={int(r['fertile'])} children={r['children']} issues={r['issues']}"
                 )
+        elif rule["kind"] in ("ast_rule", "meta_rule"):
+            if rule["count"] == 0:
+                continue
+            sev = rule.get("severity", "warn")
+            fx = f" autofix={rule['autofix']}" if rule.get("autofix") else ""
+            extra = f", verbs={rule['distinct_verbs']}" if "distinct_verbs" in rule else ""
+            lines.append(f"\n[{cat}/{rid}] ({sev}{fx}) count={rule['count']}{extra}{desc}")
+            for r in rule["items"][:limit]:
+                if "verb" in r:
+                    ln = f":{r['lineno']}" if r.get("lineno") else ""
+                    snip = f" | {r['line'][:100]}" if r.get("line") else ""
+                    lines.append(f"  {r['ref']} (#{r['object']}):{r['verb']}{ln} [{r.get('author', '')}]: {r['detail']}{snip}")
+                else:
+                    lines.append(f"  {r['ref']} (#{r['object']}).{r.get('target', '')}: {r['detail']}")
+
+    zero_v2 = [r["id"] for r in report["rules"] if r["kind"] in ("ast_rule", "meta_rule") and r["count"] == 0]
+    if zero_v2:
+        lines.append(f"\nClean v2 AST/meta rules (0 findings): {len(zero_v2)} ({', '.join(zero_v2[:12])}{'...' if len(zero_v2) > 12 else ''})")
 
     return "\n".join(lines)

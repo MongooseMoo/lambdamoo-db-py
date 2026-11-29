@@ -33,6 +33,8 @@ def register_audit(moodb: click.Group, get_db) -> None:
                   help="Only verbs whose Last-modified UTC date is on or after YYYY-MM-DD.")
     @click.option("--check", "checks", multiple=True, metavar="NAME",
                   help="Run only selected built-in check, rule id, or rule category (repeatable; default: all).")
+    @click.option("--severity", type=click.Choice(["error", "warn", "info"]), default=None,
+                  help="Minimum severity for v2 AST/meta rules (error, warn, or info).")
     @click.option("--doc-lines", type=click.IntRange(min=1), default=None,
                   help="Minimum leading docstring lines (overrides rules file; default 3).")
     @click.option("--limit", type=click.IntRange(min=0), default=20, show_default=True,
@@ -50,6 +52,7 @@ def register_audit(moodb: click.Group, get_db) -> None:
         author: str | None,
         since: str | None,
         checks: tuple[str, ...],
+        severity: str | None,
         doc_lines: int | None,
         limit: int,
         fmt: str,
@@ -105,6 +108,7 @@ def register_audit(moodb: click.Group, get_db) -> None:
                 author=author,
                 since=since_date,
                 checks=checks or None,
+                severity=severity,
                 doc_lines=doc_lines,
             )
         except AuditRuleError as exc:
