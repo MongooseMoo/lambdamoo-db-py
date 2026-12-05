@@ -158,6 +158,11 @@ def _compile_rx(pattern: str, context: str, flags: int = 0) -> re.Pattern[str]:
 
 def _validate_section_rule(section: str, item: Mapping[str, Any]) -> None:
     rid = item["id"]
+    if section in ("line_rules", "verb_rules", "boundary_rules", "object_rules"):
+        if "severity" in item and item["severity"] not in ("error", "warn", "info", "metric"):
+            raise AuditRuleError(f"{section[:-1]} {rid!r}: invalid severity {item['severity']!r}")
+        if "surfaces" in item and not isinstance(item["surfaces"], list):
+            raise AuditRuleError(f"{section[:-1]} {rid!r}: surfaces must be a list")
     if section == "line_rules":
         if not isinstance(item.get("match"), str):
             raise AuditRuleError(f"line_rule {rid!r} requires string 'match'")
@@ -344,6 +349,7 @@ def audit_database(
     checks: Sequence[str] | None = None,
     severity: str | None = None,
     doc_lines: int | None = None,
+    new_only: bool = False,
 ) -> dict[str, Any]:
     """Run universal MOO checks plus any declarative rules over a dump or diff."""
     cfg = validate_rules(rules) if rules is not None else {"version": 1}
@@ -393,10 +399,16 @@ def audit_database(
             return True
         return rule["id"] in requested or rule.get("category", "custom") in requested
 
+    def _v1_severity_ok(rule: Mapping[str, Any]) -> bool:
+        if severity is None:
+            return True
+        default_sev = "metric" if rule.get("mode") == "metric" else "warn"
+        return rule.get("severity", default_sev) in allowed_severities
+
     # Pre-compile declarative rules
     line_rules = []
     for r in cfg.get("line_rules", []):
-        if not _rule_enabled(r):
+        if not _rule_enabled(r) or not _v1_severity_ok(r):
             continue
         flags = re.IGNORECASE if r.get("ignore_case") else 0
         line_rules.append({
@@ -416,7 +428,7 @@ def audit_database(
 
     verb_rules = []
     for r in cfg.get("verb_rules", []):
-        if not _rule_enabled(r):
+        if not _rule_enabled(r) or not _v1_severity_ok(r):
             continue
         flags = re.IGNORECASE if r.get("ignore_case") else 0
         verb_rules.append({
@@ -434,7 +446,7 @@ def audit_database(
 
     boundary_rules = []
     for r in cfg.get("boundary_rules", []):
-        if not _rule_enabled(r):
+        if not _rule_enabled(r) or not _v1_severity_ok(r):
             continue
         boundary_rules.append({
             "spec": r,
@@ -446,7 +458,7 @@ def audit_database(
 
     object_rules = []
     for r in cfg.get("object_rules", []):
-        if not _rule_enabled(r):
+        if not _rule_enabled(r) or not _v1_severity_ok(r):
             continue
         object_rules.append({
             "spec": r,
@@ -482,6 +494,18 @@ def audit_database(
 
     enabled_ast_ids = set(ast_rules_map.keys())
     enabled_meta_ids = set(meta_rules_map.keys())
+    # Deduplicate overlapping v1 regex builtins when a v2 ruleset is active and user didn't pass explicit --check
+    if requested is None and cfg.get("version", 1) >= 2:
+        if "ast-hardcoded-objnum" in enabled_ast_ids or severity == "error":
+            selected_builtins.discard("raw-refs")
+        if "ast-any-catch-swallow" in enabled_ast_ids or severity == "error":
+            selected_builtins.discard("catches")
+        if "prod-docstrings" in enabled_ast_ids or "test-docstrings" in enabled_ast_ids or severity in ("error", "warn"):
+            selected_builtins.discard("docstrings")
+        if "wiz-sink-unguarded" in enabled_ast_ids or "wiz-x-cmd-unguarded" in enabled_ast_ids:
+            selected_builtins.discard("security")
+        if severity == "error":
+            selected_builtins.discard("duplicates")
     ast_ctx: AuditContext | None = None
     if enabled_ast_ids or enabled_meta_ids:
         need_ancestry = bool(
@@ -692,6 +716,7 @@ def audit_database(
 
             # AST & verb-metadata rules (v2 unified ruleset)
             if ast_ctx is not None:
+                added_num_set = set(added_nums) if (new_only and mode == "diff" and change.kind == "changed") else None
                 if enabled_ast_ids and code:
                     for hit in evaluate_verb_ast_rules(
                         code,
@@ -704,6 +729,8 @@ def audit_database(
                         ctx=ast_ctx,
                         enabled_ids=enabled_ast_ids,
                     ):
+                        if added_num_set is not None and hit["lineno"] not in added_num_set:
+                            continue
                         rid = hit["rule"]
                         bucket_r = ast_rules_map[rid]
                         bucket_r["distinct_verbs"].add((entry.num, vlabel))
@@ -719,19 +746,20 @@ def audit_database(
                             "line": hit["line"],
                         })
                 if enabled_meta_ids:
-                    for hit in evaluate_verb_meta_rules(verb, obj, ast_ctx, enabled_meta_ids):
-                        rid = hit["rule"]
-                        meta_rules_map[rid]["items"].append({
-                            "object": entry.num,
-                            "ref": obj_ref,
-                            "name": obj_name,
-                            "verb": vlabel,
-                            "index": vindex,
-                            "lineno": hit["lineno"],
-                            "author": author_raw,
-                            "detail": hit["detail"],
-                            "line": hit["line"],
-                        })
+                    if added_num_set is None:
+                        for hit in evaluate_verb_meta_rules(verb, obj, ast_ctx, enabled_meta_ids):
+                            rid = hit["rule"]
+                            meta_rules_map[rid]["items"].append({
+                                "object": entry.num,
+                                "ref": obj_ref,
+                                "name": obj_name,
+                                "verb": vlabel,
+                                "index": vindex,
+                                "lineno": hit["lineno"],
+                                "author": author_raw,
+                                "detail": hit["detail"],
+                                "line": hit["line"],
+                            })
 
             # Line-level built-ins & declarative line/boundary rules over newly added/replaced lines
             for lineno in added_nums:

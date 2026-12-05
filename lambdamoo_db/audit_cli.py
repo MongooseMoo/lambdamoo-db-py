@@ -34,7 +34,9 @@ def register_audit(moodb: click.Group, get_db) -> None:
     @click.option("--check", "checks", multiple=True, metavar="NAME",
                   help="Run only selected built-in check, rule id, or rule category (repeatable; default: all).")
     @click.option("--severity", type=click.Choice(["error", "warn", "info"]), default=None,
-                  help="Minimum severity for v2 AST/meta rules (error, warn, or info).")
+                  help="Minimum severity for declarative rules (error, warn, or info).")
+    @click.option("--new-only", is_flag=True,
+                  help="With OLD: limit AST/verb-meta findings on modified verbs to newly added/changed lines.")
     @click.option("--doc-lines", type=click.IntRange(min=1), default=None,
                   help="Minimum leading docstring lines (overrides rules file; default 3).")
     @click.option("--limit", type=click.IntRange(min=0), default=20, show_default=True,
@@ -53,6 +55,7 @@ def register_audit(moodb: click.Group, get_db) -> None:
         since: str | None,
         checks: tuple[str, ...],
         severity: str | None,
+        new_only: bool,
         doc_lines: int | None,
         limit: int,
         fmt: str,
@@ -69,6 +72,8 @@ def register_audit(moodb: click.Group, get_db) -> None:
             raise click.UsageError("--descendants requires at least one -o/--object")
         if existing and not old:
             raise click.UsageError("--existing requires an OLD dump")
+        if new_only and not old:
+            raise click.UsageError("--new-only requires an OLD dump")
 
         since_date: dt.date | None = None
         if since is not None:
@@ -110,6 +115,7 @@ def register_audit(moodb: click.Group, get_db) -> None:
                 checks=checks or None,
                 severity=severity,
                 doc_lines=doc_lines,
+                new_only=new_only,
             )
         except AuditRuleError as exc:
             raise click.ClickException(str(exc)) from exc

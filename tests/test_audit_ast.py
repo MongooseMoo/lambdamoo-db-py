@@ -229,3 +229,213 @@ def test_loads_ops_mongoose_audit_rules_if_present():
     assert loaded["version"] == 2
     assert len(loaded["ast_rules"]) >= 40
     assert len(loaded["meta_rules"]) >= 10
+
+
+def test_parity_false_positive_and_edge_case_fixes():
+    # chained-indexed-assign: distinct properties on same object are NOT chained on same base
+    assert "chained-indexed-assign" in _hit_ids(["this.a[1] = this.a[2] = 0;"])
+    assert "chained-indexed-assign" not in _hit_ids(["this.a[1] = this.b[2] = 0;"])
+
+    # type-constant-clobbered: for-loop index variable
+    assert "type-constant-clobbered" in _hit_ids(["for v, INT in (m)", "  if (typeof(v) == INT)", "    return 1;", "  endif", "endfor"])
+
+    # mixed-or-then-and with comparisons
+    assert "mixed-or-then-and" in _hit_ids(["return a || b == 1 && c;"])
+    assert "mixed-or-then-and" in _hit_ids(["return a || b != 1 && c;"])
+
+    # reentry-flag-not-task-id: clearing to 0 in finally is valid, setting to 1 is flagged
+    assert "reentry-flag-not-task-id" in _hit_ids(["this.service_busy = 1;"])
+    hits_re = [h for h in lint_source(["this.service_busy = 1;"]) if h["rule"] == "reentry-flag-not-task-id"]
+    assert "boolean 1 stored" in hits_re[0]["detail"]  # must not format raw AST dict!
+    assert "reentry-flag-not-task-id" not in _hit_ids([
+        "this.service_busy = task_id();",
+        "try",
+        "  this:work();",
+        "finally",
+        "  this.service_busy = 0;",
+        "endtry",
+    ])
+
+    # single-parent-walk: only actual v = parent(v) chain walk flags
+    assert "single-parent-walk" in _hit_ids(["while (valid(o))", "  o = parent(o);", "endwhile"])
+    assert "single-parent-walk" not in _hit_ids(["while (entries)", "  if (parent(announcer) == $garbage)", "    break;", "  endif", "endwhile"])
+
+    # inline-perm-duplication: only .owner check flags, principal identity == who does NOT
+    hits_perm = [h for h in lint_source(["caller_perms().wizard || caller_perms() == this.owner || raise(E_PERM);"]) if h["rule"] == "inline-perm-duplication"]
+    assert len(hits_perm) == 1 and "controls_strict" in hits_perm[0]["detail"]
+    assert "inline-perm-duplication" not in _hit_ids(["caller_perms().wizard || caller_perms() == who || raise(E_PERM);"])
+
+    # denial-without-return: trailing Last modified does not count as fallthrough statement
+    assert "denial-without-return" not in _hit_ids([
+        "if (!ok)",
+        '  player:tell("Permission denied.");',
+        "endif",
+        '"Last modified Sun Nov 29 00:00:00 2026 UTC by gemini (#15880@Mongoose).";',
+    ])
+
+    # test-locks-or-saved-results: boundary match ignores airlock/clock/locked
+    assert "test-locks-or-saved-results" not in _hit_ids(["this.airlock = 1;", "this.clock = 2;", "this.locked = 0;"], is_test=True)
+    assert "test-locks-or-saved-results" in _hit_ids(["this.suite_lock = 1;"], is_test=True)
+
+    # event-caller-eq-arg: skips leading docstring lines
+    assert "event-caller-eq-arg" in _hit_ids(
+        ['"Doc 1.";', '"Doc 2.";', '"Doc 3.";', '"Doc 4.";', "{paper, actor} = args;", "caller == paper || raise(E_PERM);", "this.rows = {@this.rows, actor};"],
+        verb_name="event_text_changed",
+    )
+
+
+def test_object_meta_parity_and_new_only_diff():
+    old_db = MooDatabase()
+    new_db = MooDatabase()
+    for db in (old_db, new_db):
+        sys0 = _make_obj(0, "System Object", owner=2)
+        root = _make_obj(1, "Root", owner=2, flags=int(ObjectFlags.FERTILE))
+        wiz = _make_obj(2, "Wizard", owner=2, flags=int(ObjectFlags.USER | ObjectFlags.PROGRAMMER | ObjectFlags.WIZARD))
+        db.objects = {0: sys0, 1: root, 2: wiz}
+
+    old_item = _make_obj(10, "item", owner=2, parents=[1])
+    old_item.verbs.append(_make_verb("foo", [
+        '"Doc 1.";', '"Doc 2.";', '"Doc 3.";',
+        "t = [];",
+        't["a"] = t["b"] = 1;',
+        "return t;",
+    ]))
+    old_db.objects[10] = old_item
+
+    new_item = _make_obj(10, "item", owner=2, parents=[1])
+    new_item.verbs.append(_make_verb("foo", [
+        '"Doc 1.";', '"Doc 2.";', '"Doc 3.";',
+        "t = [];",
+        't["a"] = t["b"] = 1;',
+        "x = 2;",
+        "return t;",
+    ]))
+    # Inherited (non-own) description with TODO, empty _snd map, and explicit 0 capability disable
+    new_item.properties.append(Property("description", "TODO write this", 2, 1))
+    new_item.properties.append(Property("empty_snd", {}, 2, 1))
+    new_item.properties.append(Property("capabilities", {"disabled_cap": 0}, 2, 1))
+    new_db.objects[10] = new_item
+
+    rules = validate_rules({
+        "version": 2,
+        "ast_rules": [
+            {"id": "chained-indexed-assign", "category": "moo-semantics", "severity": "error", "surfaces": ["moodb", "mcp"]},
+        ],
+        "meta_rules": [
+            {"id": "desc-author-notes", "category": "presentation", "severity": "info", "surfaces": ["moodb", "mcp"]},
+            {"id": "snd-map-invalid-keys", "category": "sound", "severity": "error", "surfaces": ["moodb", "mcp"]},
+            {"id": "capability-contract-drift", "category": "capabilities", "severity": "error", "surfaces": ["moodb", "mcp"]},
+        ],
+    })
+
+    # Without new_only: pre-existing chained-indexed-assign on line 5 is reported
+    rep_all = audit_database(new_db, old_db, rules=rules)
+    by_all = {r["id"]: r for r in rep_all["rules"]}
+    assert by_all["chained-indexed-assign"]["count"] == 1
+    assert by_all["desc-author-notes"]["count"] == 1  # inherited non-clear description now caught!
+    assert by_all["snd-map-invalid-keys"]["count"] == 0  # empty {} map ignored!
+    assert by_all["capability-contract-drift"]["count"] == 0  # explicit 0 disable ignored!
+
+    # With new_only=True: untouched line 5 is filtered out because only line 6 changed
+    rep_new = audit_database(new_db, old_db, rules=rules, new_only=True)
+    by_new = {r["id"]: r for r in rep_new["rules"]}
+    assert by_new["chained-indexed-assign"]["count"] == 0
+
+
+def test_six_new_ast_rules_and_v2_builtin_dedup():
+    # 1. undefined-local-var
+    assert "undefined-local-var" in _hit_ids(["{x} = args;", "return y + x;"])
+    assert "undefined-local-var" not in _hit_ids([
+        "{a} = args;",
+        "for v, k in (a)",
+        "  try",
+        "    return {v, k, this, player, caller, true, false, E_PERM, INT};",
+        "  except e (ANY)",
+        "    return e;",
+        "  endtry",
+        "endfor",
+    ])
+
+    # 2. fertile-caller-eq-this
+    assert "fertile-caller-eq-this" in _hit_ids(
+        ["{who} = args;", "caller == this || raise(E_PERM);", "this:login_as_player(who);"],
+        is_wizard_verb=True, is_fertile=True,
+    )
+    assert "fertile-caller-eq-this" in _hit_ids(
+        ["{who} = args;", "caller == this || caller_perms().wizard || raise(E_PERM);", "this:login_as_player(who);"],
+        is_wizard_verb=True, is_fertile=True,
+    )
+    assert "fertile-caller-eq-this" not in _hit_ids(
+        ["{who} = args;", "this == $gmcp_autologin && caller == this || raise(E_PERM);", "this:login_as_player(who);"],
+        is_wizard_verb=True, is_fertile=True,
+    )
+    assert "fertile-caller-eq-this" not in _hit_ids(
+        ["{who} = args;", "caller == this || raise(E_PERM);", "this:login_as_player(who);"],
+        is_wizard_verb=True, is_fertile=False,
+    )
+
+    # 3. wiz-privileged-verb-sink (catches both +x and -x cmds, skips guarded)
+    assert "wiz-privileged-verb-sink" in _hit_ids(
+        ["{who} = args;", 'who:force("quit");'],
+        vargs="any none none", vperms_bits=VERB_READ | VERB_DEBUG, is_wizard_verb=True,
+    )
+    assert "wiz-privileged-verb-sink" in _hit_ids(
+        ["{host} = args;", "return $network:open(host, 80);"],
+        is_wizard_verb=True,
+    )
+    assert "wiz-privileged-verb-sink" not in _hit_ids(
+        ["{who} = args;", "caller_perms().wizard || raise(E_PERM);", 'who:force("look");'],
+        is_wizard_verb=True,
+    )
+
+    # 4. typed-cmd-naked-caller-perms
+    assert "typed-cmd-naked-caller-perms" in _hit_ids(
+        ["set_task_perms(caller_perms());", "return 1;"],
+        vargs="any none none",
+    )
+    assert "typed-cmd-naked-caller-perms" not in _hit_ids(
+        ["set_task_perms(callers() ? caller_perms() | player);", "return 1;"],
+        vargs="any none none",
+    )
+
+    # 5. set-task-perms-this-owner
+    assert "set-task-perms-this-owner" in _hit_ids(["set_task_perms(this.owner);", "return 1;"])
+    assert "set-task-perms-this-owner" not in _hit_ids(
+        ["caller_perms().wizard || raise(E_PERM);", "set_task_perms(this.owner);", "return 1;"]
+    )
+
+    # 6. unreachable-after-return
+    assert "unreachable-after-return" in _hit_ids(["return 1;", "x = 2;"])
+    assert "unreachable-after-return" not in _hit_ids([
+        "return 1;",
+        '"Last modified Sun Dec 1 2026 UTC by x (#1@Mongoose).";',
+    ])
+
+    # Verify ops/files/mongoose-audit-rules.json validates cleanly with all 52 AST rules
+    ops_rules = Path(r"C:\Users\Q\projects\mongoose\ops\files\mongoose-audit-rules.json")
+    if ops_rules.exists():
+        loaded = load_rules(ops_rules)
+        assert len(loaded["ast_rules"]) >= 52
+        assert "undefined-local-var" in {r["id"] for r in loaded["ast_rules"]}
+
+    # Verify v2 builtin deduplication under severity="error"
+    db = MooDatabase()
+    db.objects = {
+        0: _make_obj(0, "System", owner=2),
+        2: _make_obj(2, "Wiz", owner=2, flags=int(ObjectFlags.WIZARD)),
+        10: _make_obj(10, "Item", owner=2),
+    }
+    db.objects[10].verbs.append(_make_verb("foo", ["return #42;"]))
+    v2_rules = validate_rules({
+        "version": 2,
+        "ast_rules": [
+            {"id": "ast-hardcoded-objnum", "category": "refs", "severity": "warn", "surfaces": ["moodb", "mcp"]},
+            {"id": "undefined-local-var", "category": "moo-semantics", "severity": "error", "surfaces": ["moodb", "mcp"]},
+        ],
+    })
+    rep_err = audit_database(db, rules=v2_rules, object_ids=(10,), severity="error")
+    assert "raw-refs" not in rep_err["builtins"]
+    assert "docstrings" not in rep_err["builtins"]
+    # Explicit --check still works!
+    rep_explicit = audit_database(db, rules=v2_rules, object_ids=(10,), checks=("raw-refs",))
+    assert "raw-refs" in rep_explicit["builtins"]

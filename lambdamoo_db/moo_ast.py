@@ -864,17 +864,30 @@ def walk_ast(tree: Any, path: tuple[Any, ...] = ()) -> Iterator[tuple[tuple[Any,
                 yield from walk_ast(item, path + (idx,))
 
 
-def expr_root_var(node: dict[str, Any]) -> str | None:
-    """Return the lowercased root variable name of an indexed/property target, or None."""
+def expr_root_var(node: dict[str, Any], *, include_props: bool = False) -> str | None:
+    """Return the lowercased root variable/property target key of an indexed expression, or None.
+
+    When ``include_props`` is True, retains literal property segments (e.g. ``this.a``,
+    ``$foo.a``) so distinct properties on the same object are not conflated.
+    """
     cur: Any = node
+    suffix = ""
     while isinstance(cur, dict):
         t = cur.get("type")
         if t == "variable":
-            return cur["name"].lower()
+            return cur["name"].lower() + suffix
         if t in ("index", "range"):
             cur = cur["base"]
         elif t == "prop":
+            if include_props:
+                pr = cur.get("property")
+                if isinstance(pr, dict) and pr.get("type") == "literal" and isinstance(pr.get("value"), str):
+                    suffix = f".{pr['value'].lower()}{suffix}"
+                else:
+                    return None
             cur = cur["object"]
+        elif include_props and t == "literal" and isinstance(cur.get("value"), ObjNum) and int(cur["value"]) == 0 and suffix:
+            return "$" + suffix[1:]
         else:
             return None
     return None
@@ -911,18 +924,18 @@ def split_chained_indexed_assigns(stmts: list[dict[str, Any]]) -> tuple[list[dic
         val = expr["value"]
         if val.get("type") != "assign" or val["target"].get("type") not in ("index", "range"):
             return [stmt]
-        b1 = expr_root_var(expr["target"])
-        b2 = expr_root_var(val["target"])
+        b1 = expr_root_var(expr["target"], include_props=True)
+        b2 = expr_root_var(val["target"], include_props=True)
         if not b1 or b1 != b2:
             return [stmt]
 
-        # Collect chain of targets from outer to inner while sharing root var b1
+        # Collect chain of targets from outer to inner while sharing root target b1
         targets: list[dict[str, Any]] = [expr["target"]]
         cur = val
         while (
             cur.get("type") == "assign"
             and cur["target"].get("type") in ("index", "range")
-            and expr_root_var(cur["target"]) == b1
+            and expr_root_var(cur["target"], include_props=True) == b1
         ):
             targets.append(cur["target"])
             cur = cur["value"]

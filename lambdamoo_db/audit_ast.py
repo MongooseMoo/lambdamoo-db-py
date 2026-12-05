@@ -51,6 +51,23 @@ DEFAULT_STRUCTURAL_ROOT_CAPS: frozenset[str] = frozenset({
 DEFAULT_VALID_SND_KEYS: frozenset[str] = frozenset({
     "group", "sound", "volume", "gain_db", "vary", "normalize", "modifiers",
 })
+DEFAULT_PRIV_METHOD_SINKS: frozenset[str] = frozenset({"force", "login_as_player"})
+DEFAULT_PRIV_SYS_VERB_SINKS: dict[str, frozenset[str]] = {
+    "wiz_utils": frozenset({"set_owner"}),
+    "recycler": frozenset({"_recycle"}),
+    "network": frozenset({"open"}),
+    "executor": frozenset({"exec", "execute", "exec_json"}),
+}
+IMPLICIT_LOCAL_VARS: frozenset[str] = (
+    frozenset({
+        "this", "player", "caller", "verb", "args", "dobj", "dobjstr", "prepstr",
+        "iobj", "iobjstr", "argstr", "true", "false",
+        "e_none", "e_type", "e_div", "e_perm", "e_propnf", "e_verbnf", "e_varnf",
+        "e_invind", "e_recmove", "e_maxrec", "e_range", "e_args", "e_nacc",
+        "e_invarg", "e_quota", "e_float", "e_file", "e_exec", "e_intrpt",
+    })
+    | TYPE_CONSTANTS
+)
 
 _DENIAL_RE = re.compile(
     r"\b(?:permission denied|you can'?t|only wizards|not allowed|unauthorized|access denied|must be a wizard|not permitted)\b",
@@ -58,6 +75,10 @@ _DENIAL_RE = re.compile(
 )
 _REENTRY_PROP_RE = re.compile(
     r"(?:^|_)(?:in_progress|re_?entry|reentering|entering|busy|is_running|running_lock|guard_flag|lock_flag)(?:$|_)",
+    re.I,
+)
+_TEST_LOCK_PROP_RE = re.compile(
+    r"(?:^|_)(?:lock|suite_lock|test_lock|last_result|last_run|saved_result|test_result)(?:$|_)",
     re.I,
 )
 _COLLECTION_VAR_RE = re.compile(
@@ -124,6 +145,12 @@ KNOWN_AST_RULE_IDS: frozenset[str] = frozenset({
     "test-docstrings",
     "ast-any-catch-broad",
     "wiz-fork-before-perms",
+    "undefined-local-var",
+    "fertile-caller-eq-this",
+    "wiz-privileged-verb-sink",
+    "typed-cmd-naked-caller-perms",
+    "set-task-perms-this-owner",
+    "unreachable-after-return",
 })
 
 KNOWN_META_RULE_IDS: frozenset[str] = frozenset({
@@ -327,6 +354,11 @@ def _infer_local_types(
             non_obj_assigned.add(vn)
             non_waif_assigned.add(vn)
             non_map_assigned.add(vn)
+            if t == "for" and "index" in n:
+                ix = n["index"].lower()
+                non_obj_assigned.add(ix)
+                non_waif_assigned.add(ix)
+                non_map_assigned.add(ix)
 
     return obj_assigned - non_obj_assigned, waif_assigned - non_waif_assigned, map_assigned - non_map_assigned
 
@@ -366,6 +398,8 @@ class AuditContext:
     sys_obj_props: frozenset[str] = field(default_factory=frozenset)
     wizard_ids: set[int] = field(default_factory=set)
     valid_ids: set[int] = field(default_factory=set)
+    fertile_ids: set[int] = field(default_factory=set)
+    sys_names_by_oid: dict[int, str] = field(default_factory=dict)
     parents_map: dict[int, list[int]] = field(default_factory=dict)
     ancestors_memo: dict[int, set[int]] = field(default_factory=dict)
     verb_names_by_obj: dict[int, set[str]] = field(default_factory=dict)
@@ -382,6 +416,8 @@ class AuditContext:
     oid_capabilities: int | None = None
     dangerous_sinks: frozenset[str] = DEFAULT_DANGEROUS_SINKS
     reader_sinks: frozenset[str] = DEFAULT_READER_SINKS
+    priv_method_sinks: frozenset[str] = DEFAULT_PRIV_METHOD_SINKS
+    priv_sys_verb_sinks: dict[str, frozenset[str]] = field(default_factory=lambda: dict(DEFAULT_PRIV_SYS_VERB_SINKS))
     presentation_verbs: frozenset[str] = DEFAULT_PRESENTATION_VERBS
     structural_root_caps: frozenset[str] = DEFAULT_STRUCTURAL_ROOT_CAPS
     valid_snd_keys: frozenset[str] = DEFAULT_VALID_SND_KEYS
@@ -449,6 +485,19 @@ class AuditContext:
         )
         ctx.dangerous_sinks = frozenset(s.lower() for s in cfg.get("dangerous_sinks", DEFAULT_DANGEROUS_SINKS))
         ctx.reader_sinks = frozenset(s.lower() for s in cfg.get("reader_sinks", DEFAULT_READER_SINKS))
+        ctx.priv_method_sinks = frozenset(s.lower() for s in cfg.get("privileged_method_sinks", DEFAULT_PRIV_METHOD_SINKS))
+        raw_psys = cfg.get("privileged_sys_verb_sinks")
+        if isinstance(raw_psys, Mapping):
+            ctx.priv_sys_verb_sinks = {
+                str(k).lower(): frozenset(str(v).lower() for v in vs)
+                for k, vs in raw_psys.items()
+                if isinstance(vs, list)
+            }
+        ctx.sys_names_by_oid = {
+            int(v): k.lower()
+            for k, v in sys_props.items()
+            if isinstance(v, ObjNum) and int(v) > 1
+        }
         ctx.presentation_verbs = frozenset(s.lower() for s in cfg.get("presentation_verbs", DEFAULT_PRESENTATION_VERBS))
         ctx.structural_root_caps = frozenset(s.lower() for s in cfg.get("structural_root_capabilities", DEFAULT_STRUCTURAL_ROOT_CAPS))
         ctx.valid_snd_keys = frozenset(cfg.get("valid_snd_keys", DEFAULT_VALID_SND_KEYS))
@@ -483,6 +532,8 @@ class AuditContext:
             ctx.valid_ids.add(head.id)
             if head.flags & ObjectFlags.WIZARD:
                 ctx.wizard_ids.add(head.id)
+            if head.flags & ObjectFlags.FERTILE:
+                ctx.fertile_ids.add(head.id)
             if need_ancestry:
                 ps = head.parents if isinstance(head.parents, list) else ([head.parents] if head.parents is not None else [])
                 ctx.parents_map[head.id] = [int(p) for p in ps if int(p) >= 0]
@@ -529,6 +580,7 @@ def evaluate_verb_ast_rules(
     ctx: AuditContext,
     enabled_ids: set[str] | frozenset[str],
     parsed: ParsedVerb | None = None,
+    is_fertile: bool | None = None,
 ) -> list[dict[str, Any]]:
     """Run all enabled AST rules on one verb, returning structured finding dicts."""
     if not code or not enabled_ids:
@@ -579,13 +631,126 @@ def evaluate_verb_ast_rules(
     # mixed-case-var (raw input)
     if "mixed-case-var" in enabled_ids:
         for low, spellings in parsed.var_spellings.items():
-            if len(spellings) > 1 and low not in TYPE_CONSTANTS:
+            if len(spellings) > 1 and low not in TYPE_CONSTANTS and low not in ("true", "false"):
                 emit("mixed-case-var", 1, f"variable spelled {sorted(spellings)}")
 
     has_strict_perm = _subtree_has_strict_perm_guard(ast)
     has_stp = _subtree_contains_call(ast, {"set_task_perms"})
+    has_callers = _subtree_contains_call(ast, {"callers"})
     has_pass = _subtree_contains_call(ast, {"pass"})
     mut_builtins = ctx.dangerous_sinks | frozenset({"move", "recycle", "create", "kill_task", "clear_property"})
+    fertile_obj = (oid in ctx.fertile_ids) if is_fertile is None else is_fertile
+    target_sys_name = ctx.sys_names_by_oid.get(oid, "")
+
+    # undefined-local-var
+    if "undefined-local-var" in enabled_ids:
+        bound_vars: set[str] = set(IMPLICIT_LOCAL_VARS)
+        for _, n in walk_ast(ast):
+            nt = n.get("type")
+            if nt == "assign":
+                tgt = n["target"]
+                if tgt.get("type") == "variable":
+                    bound_vars.add(tgt["name"].lower())
+                elif tgt.get("type") == "scatter":
+                    for it in tgt["items"]:
+                        bound_vars.add(it["var"].lower())
+            elif nt == "for":
+                bound_vars.add(n["var"].lower())
+                if "index" in n:
+                    bound_vars.add(n["index"].lower())
+            elif nt == "for_range":
+                bound_vars.add(n["var"].lower())
+            elif nt == "fork" and "var" in n:
+                bound_vars.add(n["var"].lower())
+            elif nt == "try_except":
+                for ex in n["excepts"]:
+                    if "var" in ex:
+                        bound_vars.add(ex["var"].lower())
+        undef_seen: set[str] = set()
+        for _, n in walk_ast(ast):
+            if n.get("type") == "variable":
+                vn = n["name"]
+                vlow = vn.lower()
+                if vlow not in bound_vars and vlow not in undef_seen:
+                    undef_seen.add(vlow)
+                    emit("undefined-local-var", ln(n), f"variable '{vn}' read without being assigned (E_VARNF)")
+
+    # fertile-caller-eq-this
+    if "fertile-caller-eq-this" in enabled_ids and is_wizard_verb and has_x and not is_test and fertile_obj:
+        fertile_sinks = ctx.dangerous_sinks | frozenset({"call_function", "curl", "move", "recycle", "create", "kill_task"})
+        has_priv_sink = False
+        has_cet = False
+        has_cet_or_wiz = False
+        has_wiz_prop = False
+        has_this_pin = False
+        cet_line = 1
+
+        def _is_cet_cmp(node: dict[str, Any], ops: tuple[str, ...]) -> bool:
+            if node.get("type") != "binary" or node["op"] not in ops:
+                return False
+            return (_is_var(node["lhs"], "caller") and _is_var(node["rhs"], "this")) or (
+                _is_var(node["rhs"], "caller") and _is_var(node["lhs"], "this")
+            )
+
+        for _, n in walk_ast(ast):
+            nt = n.get("type")
+            if nt == "call" and n["function"].lower() in fertile_sinks:
+                has_priv_sink = True
+            elif nt == "verb_call":
+                vnm = (_is_lit_str(n["verb"]) or "").lower()
+                vsp = (_is_sys_prop(n["object"]) or "").lower()
+                if vnm in ctx.priv_method_sinks or (vsp in ctx.priv_sys_verb_sinks and vnm in ctx.priv_sys_verb_sinks[vsp]):
+                    has_priv_sink = True
+            elif nt == "prop" and (_is_lit_str(n["property"]) or "").lower() == "wizard":
+                has_wiz_prop = True
+            elif nt == "binary":
+                op = n["op"]
+                if op == "||" and (_is_cet_cmp(n["lhs"], ("==",)) or _is_cet_cmp(n["rhs"], ("==",))):
+                    has_cet_or_wiz = True
+                    cet_line = ln(n)
+                elif _is_cet_cmp(n, ("==", "!=")):
+                    if not has_cet:
+                        has_cet = True
+                        cet_line = ln(n)
+                elif op in ("==", "!=", "in") and not has_this_pin:
+                    l_th = _is_var(n["lhs"], "this")
+                    r_th = _is_var(n["rhs"], "this")
+                    if l_th or r_th:
+                        oth = n["rhs"] if l_th else n["lhs"]
+                        if _is_sys_prop(oth) or (oth.get("type") == "literal" and isinstance(oth.get("value"), ObjNum)) or (op == "in" and oth.get("type") == "list"):
+                            has_this_pin = True
+        if has_priv_sink and has_cet and not has_this_pin and (not has_wiz_prop or has_cet_or_wiz):
+            emit("fertile-caller-eq-this", cet_line, "fertile wizard +x verb guards privileged sink with caller == this without pinning this == $<ref>")
+
+    # unreachable-after-return
+    if "unreachable-after-return" in enabled_ids:
+        def _check_unreachable(stmts: Sequence[dict[str, Any]]) -> None:
+            terminated = False
+            for s in stmts:
+                st = s.get("type")
+                if terminated:
+                    if st == "expr" and _is_lit_str(s["expr"]) is not None:
+                        continue
+                    emit("unreachable-after-return", ln(s), f"unreachable {st} statement after unconditional exit")
+                    break
+                if st == "if":
+                    for arm in s["arms"]:
+                        _check_unreachable(arm["body"])
+                    if "else" in s:
+                        _check_unreachable(s["else"])
+                elif st in ("for", "for_range", "while", "fork"):
+                    _check_unreachable(s["body"])
+                elif st == "try_except":
+                    _check_unreachable(s["body"])
+                    for ex in s["excepts"]:
+                        _check_unreachable(ex["body"])
+                elif st == "try_finally":
+                    _check_unreachable(s["body"])
+                    _check_unreachable(s["finally"])
+                if _has_terminator([s]):
+                    terminated = True
+
+        _check_unreachable(ast)
 
     # Emptiness-checked vars for random-element-unchecked
     checked_vars: set[str] = set()
@@ -645,7 +810,7 @@ def evaluate_verb_ast_rules(
     # event-caller-eq-arg
     if "event-caller-eq-arg" in enabled_ids and is_event and not is_test and _subtree_has_mutation(ast, mut_builtins):
         arg_vars: set[str] = set()
-        for stmt in ast[:5]:
+        for stmt in ast[doc_cnt : doc_cnt + 5]:
             if stmt.get("type") == "expr" and stmt["expr"].get("type") == "assign":
                 a = stmt["expr"]
                 if _is_var(a["value"], "args") and a["target"].get("type") == "scatter":
@@ -653,7 +818,7 @@ def evaluate_verb_ast_rules(
                         arg_vars.add(it["var"].lower())
                 elif a["value"].get("type") == "index" and _is_var(a["value"]["base"], "args") and a["target"].get("type") == "variable":
                     arg_vars.add(a["target"]["name"].lower())
-        if arg_vars and not _subtree_contains_call(ast, {"caller_perms", "controls"}):
+        if arg_vars and not _subtree_contains_call(ast, {"caller_perms", "controls", "controls_strict"}):
             for _, n in walk_ast(ast):
                 if n.get("type") == "binary" and n["op"] in ("==", "!="):
                     other = n["rhs"] if _is_var(n["lhs"], "caller") else (n["lhs"] if _is_var(n["rhs"], "caller") else None)
@@ -710,7 +875,12 @@ def evaluate_verb_ast_rules(
                     for it in tgt["items"]:
                         if it["var"].lower() in TYPE_CONSTANTS:
                             assigned_tc.setdefault(it["var"].lower(), ln(n))
-            elif t in ("for", "for_range") and n["var"].lower() in TYPE_CONSTANTS:
+            elif t == "for":
+                if n["var"].lower() in TYPE_CONSTANTS:
+                    assigned_tc.setdefault(n["var"].lower(), ln(n))
+                if n.get("index", "").lower() in TYPE_CONSTANTS:
+                    assigned_tc.setdefault(n["index"].lower(), ln(n))
+            elif t == "for_range" and n["var"].lower() in TYPE_CONSTANTS:
                 assigned_tc.setdefault(n["var"].lower(), ln(n))
             elif t == "try_except":
                 for ex in n["excepts"]:
@@ -729,13 +899,22 @@ def evaluate_verb_ast_rules(
                                 emit("type-constant-clobbered", ln(n), f"clobbers type constant '{tc}' (L{assigned_tc[tc]}) compared with typeof()")
                                 break
 
-    # denial-without-return (direct statement inside no-else if body with statements after)
+    # denial-without-return (direct statement inside no-else if body with real statements after)
     if "denial-without-return" in enabled_ids and not is_test:
+        def _is_last_modified_stmt(stmt: dict[str, Any]) -> bool:
+            if stmt.get("type") != "expr":
+                return False
+            ls = _is_lit_str(stmt["expr"])
+            return isinstance(ls, str) and ls.startswith("Last modified ")
+
         def _check_denials(stmts: Sequence[dict[str, Any]]) -> None:
+            eff_len = len(stmts)
+            while eff_len > 0 and _is_last_modified_stmt(stmts[eff_len - 1]):
+                eff_len -= 1
             for i, s in enumerate(stmts):
                 st = s.get("type")
                 if st == "if":
-                    if "else" not in s and i + 1 < len(stmts):
+                    if "else" not in s and i + 1 < eff_len:
                         for arm in s["arms"]:
                             if not _has_terminator(arm["body"]):
                                 denied = None
@@ -783,6 +962,7 @@ def evaluate_verb_ast_rules(
     # Per-node walk
     wiz_sink_emitted = False
     wiz_reader_emitted = False
+    wiz_priv_v_emitted = False
     unscoped_kill_emitted = False
     inline_perm_emitted = False
     test_lock_emitted = False
@@ -795,8 +975,8 @@ def evaluate_verb_ast_rules(
         if t == "assign" and n["target"].get("type") in ("index", "range"):
             val = n["value"]
             if val.get("type") == "assign" and val["target"].get("type") in ("index", "range"):
-                b1 = expr_root_var(n["target"])
-                b2 = expr_root_var(val["target"])
+                b1 = expr_root_var(n["target"], include_props=True)
+                b2 = expr_root_var(val["target"], include_props=True)
                 if b1 and b1 == b2:
                     emit("chained-indexed-assign", line_no, f"chained indexed assign on '{b1}' drops inner write")
 
@@ -828,7 +1008,7 @@ def evaluate_verb_ast_rules(
             if lhs.get("type") == "binary" and lhs["op"] == "||" and id(lhs) not in paren_nodes:
                 emit("mixed-or-then-and", line_no, "unparenthesized `a || b && c` groups as `(a || b) && c`")
 
-        # inline-perm-duplication
+        # inline-perm-duplication (object .owner check only — NOT principal identity == who)
         if t == "binary" and n["op"] == "||" and oid != ctx.oid_perm_utils and not inline_perm_emitted and not is_test:
             def _is_cp_wiz(e: dict[str, Any]) -> bool:
                 return (
@@ -837,11 +1017,17 @@ def evaluate_verb_ast_rules(
                     and e["object"].get("type") == "call"
                     and e["object"]["function"].lower() == "caller_perms"
                 )
+            def _is_cp_call(e: dict[str, Any]) -> bool:
+                return e.get("type") == "call" and e["function"].lower() == "caller_perms"
+            def _is_owner_prop(e: dict[str, Any]) -> bool:
+                return e.get("type") == "prop" and (_is_lit_str(e["property"]) or "").lower() == "owner"
             if _is_cp_wiz(n["lhs"]) or _is_cp_wiz(n["rhs"]):
                 other = n["rhs"] if _is_cp_wiz(n["lhs"]) else n["lhs"]
-                if other.get("type") == "binary" and other["op"] == "==" and _subtree_contains_call(other, {"caller_perms"}):
-                    emit("inline-perm-duplication", line_no, "hand-rolled `caller_perms().wizard || caller_perms() == ...` (use $perm_utils:controls)")
-                    inline_perm_emitted = True
+                if other.get("type") == "binary" and other["op"] == "==":
+                    ol, orr = other["lhs"], other["rhs"]
+                    if (_is_cp_call(ol) and _is_owner_prop(orr)) or (_is_cp_call(orr) and _is_owner_prop(ol)):
+                        emit("inline-perm-duplication", line_no, "hand-rolled `caller_perms().wizard || caller_perms() == x.owner` (use $perm_utils:controls_strict)")
+                        inline_perm_emitted = True
 
         # for_range / for rules
         if t == "for_range":
@@ -873,14 +1059,16 @@ def evaluate_verb_ast_rules(
                 pl = pname.lower()
                 if pl == "material_profiles" and oid != ctx.oid_material_engine and not is_test:
                     emit("whole-material-profiles-write", line_no, "direct .material_profiles = write outside $material_engine")
-                if not is_test and _REENTRY_PROP_RE.search(pname) and _is_lit_num(n["value"]) in (0, 1):
-                    emit("reentry-flag-not-task-id", line_no, f"boolean {n['value']} stored in .{pname} instead of task_id()")
+                if not is_test and _REENTRY_PROP_RE.search(pname) and n["value"].get("type") == "literal":
+                    lval = n["value"].get("value")
+                    if (isinstance(lval, bool) and lval is True) or (type(lval) is int and lval == 1):
+                        emit("reentry-flag-not-task-id", line_no, f"boolean {lval} stored in .{pname} instead of task_id()")
                 if is_test and id(n) not in protected_ids:
                     sp = _is_sys_prop(tgt["object"])
                     if sp and sp.lower() not in ("test_runner", "fixtures"):
                         emit("test-live-singleton-mutation", line_no, f"test mutates ${sp}.{pname} outside try..finally")
                 if is_test and not test_lock_emitted and _is_var(tgt["object"], "this"):
-                    if any(k in pl for k in ("lock", "last_result", "last_run", "saved_result", "test_result", "suite_lock")):
+                    if _TEST_LOCK_PROP_RE.search(pname):
                         emit("test-locks-or-saved-results", line_no, f"test writes .{pname} on this")
                         test_lock_emitted = True
 
@@ -905,9 +1093,23 @@ def evaluate_verb_ast_rules(
             tag = f"named fork {n['var']}" if "var" in n else "anonymous fork"
             emit("ast-raw-fork", line_no, tag)
 
-        # single-parent-walk
-        if t == "while" and not is_test and _subtree_contains_call(n, {"parent"}) and not _subtree_contains_call(n, {"parents", "ancestors"}):
-            emit("single-parent-walk", line_no, "while loop walks parent() instead of parents()/ancestors()")
+        # single-parent-walk (require actual v = parent(v) chain walk inside while)
+        if t == "while" and not is_test and not _subtree_contains_call(n, {"parents", "ancestors"}):
+            has_pwalk = False
+            for _, wn in walk_ast(n):
+                if (
+                    wn.get("type") == "assign"
+                    and wn["target"].get("type") == "variable"
+                    and wn["value"].get("type") == "call"
+                    and wn["value"]["function"].lower() == "parent"
+                    and len(wn["value"]["args"]) == 1
+                ):
+                    pa = wn["value"]["args"][0]
+                    if pa.get("type") == "variable" and pa["name"].lower() == wn["target"]["name"].lower():
+                        has_pwalk = True
+                        break
+            if has_pwalk:
+                emit("single-parent-walk", line_no, "while loop walks parent() instead of parents()/ancestors()")
 
         # index rules
         if t == "index":
@@ -946,6 +1148,12 @@ def evaluate_verb_ast_rules(
             if fn == "set_task_local" and len(n["args"]) == 1 and not is_test:
                 if n["args"][0].get("type") in ("map", "list", "literal"):
                     emit("task-local-clobber", line_no, f"set_task_local({n['args'][0]['type']}) overwrites whole task_local()")
+            if fn == "set_task_perms" and len(n["args"]) == 1 and not is_test:
+                a1 = n["args"][0]
+                if vargs != "this none this" and not has_callers and a1.get("type") == "call" and a1["function"].lower() == "caller_perms":
+                    emit("typed-cmd-naked-caller-perms", line_no, f"typed cmd ({vargs}) calls set_task_perms(caller_perms()) without callers() check")
+                elif not has_strict_perm and a1.get("type") == "prop" and _is_var(a1["object"], "this") and (_is_lit_str(a1["property"]) or "").lower() == "owner":
+                    emit("set-task-perms-this-owner", line_no, "unguarded set_task_perms(this.owner) escalation")
             if is_wizard_verb and has_x and not is_test and not has_strict_perm:
                 if fn in ctx.dangerous_sinks and not wiz_sink_emitted:
                     if not (fn == "boot_player" and oid in ctx.login_boot_oids):
@@ -971,6 +1179,15 @@ def evaluate_verb_ast_rules(
         if t == "verb_call":
             vn = (_is_lit_str(n["verb"]) or "").lower()
             sp = _is_sys_prop(n["object"])
+
+            if is_wizard_verb and not is_test and not has_strict_perm and not has_stp and not wiz_priv_v_emitted:
+                spl = sp.lower() if sp else ""
+                if vn in ctx.priv_method_sinks:
+                    emit("wiz-privileged-verb-sink", line_no, f"wizard verb calls :{vn}() without perm check or set_task_perms")
+                    wiz_priv_v_emitted = True
+                elif spl and spl != target_sys_name and spl in ctx.priv_sys_verb_sinks and vn in ctx.priv_sys_verb_sinks[spl]:
+                    emit("wiz-privileged-verb-sink", line_no, f"wizard verb calls ${sp}:{vn}() without perm check or set_task_perms")
+                    wiz_priv_v_emitted = True
 
             if vn == "get" and len(n["args"]) == 1:
                 recv = n["object"]
@@ -1111,11 +1328,11 @@ def evaluate_object_meta_rules(
                         "detail": f"readable (+r) secret-like property (len={len(val)}, owner=#{int(p.owner)}) [VALUE REDACTED]",
                     })
 
-        # capability-contract-drift (honors #9777:validate — skips material verb check)
+        # capability-contract-drift (honors #9777:validate — skips material verb check and explicit 0 disables)
         if "capability-contract-drift" in enabled_ids and pl == "capabilities" and isinstance(val, dict) and ctx.cap_specs:
             for cname, cdata in val.items():
                 cl = str(cname).lower()
-                if cl == "material":
+                if cl == "material" or cdata == 0 or cdata is False:
                     continue
                 if cl not in ctx.cap_specs:
                     findings.append({
@@ -1148,18 +1365,18 @@ def evaluate_object_meta_rules(
         # waif-prop-clone-reset
         if "waif-prop-clone-reset" in enabled_ids and is_own and is_fertile and isinstance(val, WaifReference):
             own_v = ctx.verb_names_by_obj.get(oid, ())
-            if not any(x in own_v for x in ("clone", "initialize", "init_for_core")):
+            if not any(x in own_v for x in ("clone", "cloned", "event_cloned", "initialize", "init_for_core")):
                 findings.append({
                     "rule": "waif-prop-clone-reset",
                     "target": pname,
-                    "detail": "fertile object defines WaifReference default with no clone/initialize override",
+                    "detail": "fertile object defines WaifReference default with no clone/cloned/initialize override",
                 })
 
-        # snd-map-invalid-keys (exact #2585:_snd_candidates schema)
+        # snd-map-invalid-keys (exact #2585:_snd_candidates schema; skips empty map [])
         if "snd-map-invalid-keys" in enabled_ids and pl.endswith("_snd") and val is not None:
             entries = val if isinstance(val, list) else [val]
             for entry in entries:
-                if isinstance(entry, dict):
+                if isinstance(entry, dict) and entry:
                     bad = [str(k) for k in entry.keys() if str(k) not in ctx.valid_snd_keys]
                     if bad:
                         findings.append({
@@ -1195,15 +1412,19 @@ def evaluate_object_meta_rules(
 
         # stored-lf-cr
         if "stored-lf-cr" in enabled_ids and (pl in ("description", "smell_msg", "integrate_room_msg") or pl.endswith("_msg")):
-            if isinstance(val, str) and ("\n" in val or "\r" in val):
+            has_bad_nl = (
+                (isinstance(val, str) and ("\n" in val or "\r" in val))
+                or (isinstance(val, list) and any(isinstance(x, str) and ("\n" in x or "\r" in x) for x in val))
+            )
+            if has_bad_nl:
                 findings.append({
                     "rule": "stored-lf-cr",
                     "target": pname,
                     "detail": f"raw CR/LF in string property .{pname}",
                 })
 
-        # desc-author-notes (own/non-clear description only, excluding generic utilities placeholder)
-        if "desc-author-notes" in enabled_ids and is_own and pl == "description" and val is not None:
+        # desc-author-notes (non-clear description on non-root objects)
+        if "desc-author-notes" in enabled_ids and pl == "description" and oid != 1 and val is not None:
             text = val if isinstance(val, str) else ("\n".join(x for x in val if isinstance(x, str)) if isinstance(val, list) else "")
             m = _DESC_AUTHOR_NOTE_RE.search(text)
             if m:
@@ -1225,6 +1446,7 @@ def lint_source(
     vperms_bits: int = 0xD,  # rxd
     is_wizard_verb: bool = False,
     is_test: bool = False,
+    is_fertile: bool | None = None,
     oid: int = 9999,
     ctx: AuditContext | None = None,
     include_raw: bool = True,
@@ -1258,6 +1480,7 @@ def lint_source(
         oid=oid,
         ctx=ctx,
         enabled_ids=enabled,
+        is_fertile=is_fertile,
     )
     enriched: list[dict[str, Any]] = []
     for h in raw_hits:
