@@ -689,12 +689,12 @@ class Reader:
             if debug:
                 logger.debug(f"  reading property[{idx}]")
             value = self.readValue(db)
-            if self._layout_only:
-                value = None  # the split scan keeps property names, never values
             owner = self.readObjnum()
             perms = self.readInt()  # Property's converter makes it PropertyFlags
             if debug:
                 logger.debug(f"    owner=#{owner}, perms={perms}")
+            if self._layout_only:
+                continue  # the split scan needs only where the values end, so it keeps no properties
             property = Property(propertyName, value, owner, perms)
             obj.properties.append(property)
 
