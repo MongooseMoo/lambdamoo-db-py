@@ -398,7 +398,8 @@ class Reader:
         db.waifs[index] = new
         while (cur := self.readInt()) < 3 * 32 and cur > -1:
             value = self.readValue(db)
-            props.append((cur, value))  # Store as (slot_index, value) tuple
+            if not self._layout_only:  # the split scan keeps no waif values
+                props.append((cur, value))  # Store as (slot_index, value) tuple
         if cur != -1:
             self.parse_error("invalid waif property slot terminator")
         if self.readString() != ".":
@@ -589,9 +590,11 @@ class Reader:
 
     def readCode(self) -> list[str]:
         code = []
+        keep = not self._layout_only  # the split scan needs only where a program ends
         lastLine = self.readString()
         while lastLine != ".":
-            code.append(lastLine)
+            if keep:
+                code.append(lastLine)
             lastLine = self.readString()
         return code
 
@@ -686,6 +689,8 @@ class Reader:
             if debug:
                 logger.debug(f"  reading property[{idx}]")
             value = self.readValue(db)
+            if self._layout_only:
+                value = None  # the split scan keeps property names, never values
             owner = self.readObjnum()
             perms = self.readInt()  # Property's converter makes it PropertyFlags
             if debug:

@@ -27,7 +27,7 @@ import os
 import re
 import stat
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from .database import MooDatabase
 from .enums import DBVersions
@@ -108,8 +108,12 @@ class _BoundaryReader(Reader):
         super().readVerb(db)
 
 
-def split_bytes(data: bytes) -> list[tuple[str, bytes]]:
-    """Cut a v17 dump into named pieces whose concatenation is exactly ``data``."""
+def split_offsets(data: bytes) -> list[tuple[str, int, int]]:
+    """Cut a v17 dump into named ``(name, start, end)`` spans that tile ``data`` exactly.
+
+    The spans start at 0, follow each other with no gap or overlap, and end at
+    ``len(data)``, so the pieces ``data[start:end]`` concatenate to ``data``.
+    """
     first_line = data[: data.find(b"\n")]
     if first_line.rstrip(b"\r") != _V17_HEADER:
         raise SplitError("only format version 17 is supported")
@@ -128,24 +132,26 @@ def split_bytes(data: bytes) -> list[tuple[str, bytes]]:
         raise SplitError("piece offsets are not strictly increasing")
 
     ends = offsets[1:] + [len(data)]
-    pieces = [(name, data[start:end]) for (start, name), end in zip(marks, ends)]
-    if b"".join(piece for _, piece in pieces) != data:
-        raise SplitError("pieces do not reassemble to the source")
-    return pieces
+    return [(name, start, end) for (start, name), end in zip(marks, ends)]
 
 
-def manifest_text(pieces: list[tuple[str, bytes]], data: bytes) -> str:
+def split_bytes(data: bytes) -> list[tuple[str, bytes]]:
+    """Cut a v17 dump into named pieces whose concatenation is exactly ``data``."""
+    return [(name, data[start:end]) for name, start, end in split_offsets(data)]
+
+
+def manifest_text(names: list[str], data: bytes) -> str:
     lines = [
         MAGIC,
         f"# sha256 {hashlib.sha256(data).hexdigest()}",
         f"# bytes {len(data)}",
-        f"# pieces {len(pieces)}",
+        f"# pieces {len(names)}",
     ]
-    lines.extend(name for name, _ in pieces)
+    lines.extend(names)
     return "\n".join(lines) + "\n"
 
 
-def _write_atomic(path: Path, content: bytes) -> None:
+def _write_atomic(path: Path, content: bytes | memoryview) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_bytes(content)
@@ -160,20 +166,24 @@ def write_split(
     """Split ``data`` into ``out_dir``, rewriting only pieces whose bytes changed.
 
     Stale ``*.moo`` pieces from an earlier split are removed. Nothing else in
-    ``out_dir`` is touched. The result is joined back from disk and verified.
+    ``out_dir`` is touched. The pieces are read back from disk one at a time and
+    their concatenation verified against the source's size and SHA-256.
     """
-    pieces = split_bytes(data)
-    oversized = [(name, len(piece)) for name, piece in pieces if len(piece) > max_piece_bytes]
+    spans = split_offsets(data)
+    oversized = [(name, end - start) for name, start, end in spans if end - start > max_piece_bytes]
     if oversized:
         detail = ", ".join(f"{name} ({size} bytes)" for name, size in oversized)
         raise SplitError(f"pieces exceed {max_piece_bytes} bytes: {detail}")
 
     root = Path(out_dir)
     root.mkdir(parents=True, exist_ok=True)
-    stats = {"pieces": len(pieces), "written": 0, "unchanged": 0, "removed": 0}
-    wanted = {name for name, _ in pieces}
-    for name, piece in pieces:
+    stats = {"pieces": len(spans), "written": 0, "unchanged": 0, "removed": 0}
+    names = [name for name, _, _ in spans]
+    wanted = set(names)
+    view = memoryview(data)  # slices of a view share data's buffer instead of copying it
+    for name, start, end in spans:
         path = root / name
+        piece = view[start:end]
         if path.is_file() and path.stat().st_size == len(piece) and path.read_bytes() == piece:
             stats["unchanged"] += 1
             continue
@@ -189,8 +199,8 @@ def write_split(
         if subdir.is_dir() and not any(subdir.iterdir()):
             subdir.rmdir()
 
-    _write_atomic(root / MANIFEST, manifest_text(pieces, data).encode())
-    join_dir(root)  # raises if what is on disk does not reproduce the source
+    _write_atomic(root / MANIFEST, manifest_text(names, data).encode())
+    verify_dir(root)  # raises if what is on disk does not reproduce the source
     return stats
 
 
@@ -276,30 +286,51 @@ def read_manifest(in_dir: str | os.PathLike[str]) -> tuple[str, int, list[str]]:
     return parse_manifest(_regular_path(Path(in_dir), MANIFEST).read_bytes())
 
 
-def join_parts(manifest: bytes | str, read_piece: Callable[[str], bytes]) -> bytes:
-    """Join validated ordered pieces from a filesystem or immutable Git source."""
+def _checked_pieces(manifest: bytes | str, read_piece: Callable[[str], bytes]) -> Iterator[bytes]:
+    """Yield the MANIFEST's pieces in order; after the last, raise unless together they match its size and SHA-256.
+
+    The manifest is validated before the first piece is read. Each piece is
+    hashed as it passes, so a caller that drops the pieces verifies the whole
+    join while holding only one piece at a time.
+    """
     sha256, size, names = parse_manifest(manifest)
-    pieces = []
+    digest = hashlib.sha256()
+    total = 0
     for name in names:
         piece = read_piece(name)
         if not isinstance(piece, bytes):
             raise SplitError("piece callback did not return bytes")
-        pieces.append(piece)
-    data = b"".join(pieces)
-    actual = hashlib.sha256(data).hexdigest()
-    if len(data) != size or actual != sha256:
-        raise SplitError(f"join mismatch: expected {size} bytes sha256 {sha256}, got {len(data)} bytes sha256 {actual}")
-    return data
+        digest.update(piece)
+        total += len(piece)
+        yield piece
+    actual = digest.hexdigest()
+    if total != size or actual != sha256:
+        raise SplitError(f"join mismatch: expected {size} bytes sha256 {sha256}, got {total} bytes sha256 {actual}")
 
 
-def join_dir(in_dir: str | os.PathLike[str]) -> bytes:
-    """Reassemble a split directory and verify it against its MANIFEST."""
+def join_parts(manifest: bytes | str, read_piece: Callable[[str], bytes]) -> bytes:
+    """Join validated ordered pieces from a filesystem or immutable Git source."""
+    return b"".join(_checked_pieces(manifest, read_piece))
+
+
+def _dir_pieces(in_dir: str | os.PathLike[str]) -> Iterator[bytes]:
     root = Path(in_dir)
     manifest = _regular_path(root, MANIFEST).read_bytes()
     _, _, names = parse_manifest(manifest)
     # Preflight all paths before opening any piece.
     paths = {name: _regular_path(root, name) for name in names}
-    return join_parts(manifest, lambda name: paths[name].read_bytes())
+    return _checked_pieces(manifest, lambda name: paths[name].read_bytes())
+
+
+def join_dir(in_dir: str | os.PathLike[str]) -> bytes:
+    """Reassemble a split directory and verify it against its MANIFEST."""
+    return b"".join(_dir_pieces(in_dir))
+
+
+def verify_dir(in_dir: str | os.PathLike[str]) -> None:
+    """Check a split directory against its MANIFEST, reading one piece at a time; raises SplitError on a mismatch."""
+    for _ in _dir_pieces(in_dir):
+        pass
 
 
 def first_difference(in_dir: str | os.PathLike[str], original: bytes) -> str | None:

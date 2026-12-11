@@ -1,9 +1,12 @@
+import hashlib
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
 
+from lambdamoo_db.cli import moodb_split
 from lambdamoo_db.reader import load
-from lambdamoo_db.split import MANIFEST, SplitError, first_difference, join_dir, read_manifest, split_bytes, write_split
+from lambdamoo_db.split import MANIFEST, SplitError, first_difference, join_dir, read_manifest, split_bytes, verify_dir, write_split
 
 PROJECT_ROOT = Path(__file__).parent.parent
 V17_DBS = [
@@ -98,6 +101,45 @@ def test_line_endings_are_preserved(tmp_path, ending):
     write_split(data, tmp_path)
     assert join_dir(tmp_path) == data
     assert b"\r" not in (tmp_path / MANIFEST).read_bytes()
+
+
+# Recorded from the implementation before streaming (split.py at main, 2026-12-11):
+# the CLI's summary line and a digest of every file it wrote, names and bytes.
+PREVIOUS_SPLIT_OUTPUT = {
+    "TypedMapKeys.db": ("split ok: 14 pieces, 14 written, 0 unchanged, 0 removed\n",
+                        "8bab27227098379ce726a66d54cc02585d1242fa9997d8eec2bbb30b9a4a0c91"),
+    "toastcore.db": ("split ok: 245 pieces, 245 written, 0 unchanged, 0 removed\n",
+                     "4d3371328910da349b2188d124f024bf92d788c9737673078b78db8666573af9"),
+    "toast2.db": ("split ok: 247 pieces, 247 written, 0 unchanged, 0 removed\n",
+                  "2b2b5b4e2326822c7fba6a50cd1d815d07051d6bc3c3f8585925543a10616a0a"),
+}
+
+
+def _tree_digest(root):
+    digest = hashlib.sha256()
+    for path in sorted(p for p in root.rglob("*") if p.is_file()):
+        digest.update(path.relative_to(root).as_posix().encode() + b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+@pytest.mark.parametrize("path", V17_DBS, ids=lambda p: p.name)
+def test_split_output_matches_previous_implementation_and_rejoins_exactly(tmp_path, path):
+    out = tmp_path / "split"
+    result = CliRunner().invoke(moodb_split, [str(path), str(out)])
+    assert result.exit_code == 0, result.output
+    assert (result.output, _tree_digest(out)) == PREVIOUS_SPLIT_OUTPUT[path.name]
+    assert join_dir(out) == path.read_bytes()
+    verify_dir(out)
+
+
+def test_verify_dir_rejects_tampered_piece(tmp_path):
+    data = (PROJECT_ROOT / "toastcore.db").read_bytes()
+    write_split(data, tmp_path)
+    piece = tmp_path / "objects" / "1.moo"
+    piece.write_bytes(piece.read_bytes() + b"x")
+    with pytest.raises(SplitError, match="join mismatch"):
+        verify_dir(tmp_path)
 
 
 def test_oversized_piece_is_rejected(tmp_path):
