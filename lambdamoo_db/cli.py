@@ -2338,6 +2338,10 @@ from .audit_cli import register_audit
 
 register_audit(moodb, _db)
 
+from .duplicates_cli import register_duplicates
+
+register_duplicates(moodb, _db)
+
 
 @moodb.command()
 @click.argument("other", type=click.Path(exists=True, dir_okay=False))

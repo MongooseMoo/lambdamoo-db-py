@@ -6,7 +6,7 @@ Matches ToastStunt's ``src/parser.y`` and ``src/ast_map.cc`` (``docs/Features/as
 - Literals use Python ``int``/``float``/``str``, :class:`~lambdamoo_db.database.ObjNum`,
   and :class:`~lambdamoo_db.database.MooError`.
 - :func:`parse_moo` also retains side metadata keyed by ``id(node)`` (1-based line
-  numbers, explicitly parenthesized expressions, and raw identifier spellings) so
+  numbers, each statement's last line, explicitly parenthesized expressions, and raw identifier spellings) so
   the AST dicts themselves remain 100% ToastStunt-clean.
 """
 
@@ -313,7 +313,7 @@ _STMT_TERMINATORS = frozenset({
 
 
 class _Parser:
-    __slots__ = ("tokens", "pos", "dollars_ok", "lines", "paren_nodes", "var_spellings")
+    __slots__ = ("tokens", "pos", "dollars_ok", "lines", "paren_nodes", "var_spellings", "end_lines")
 
     def __init__(self, tokens: list[Token]) -> None:
         self.tokens = tokens
@@ -322,6 +322,7 @@ class _Parser:
         self.lines: dict[int, int] = {}
         self.paren_nodes: set[int] = set()
         self.var_spellings: dict[str, set[str]] = {}
+        self.end_lines: dict[int, int] = {}
 
     def _peek(self, offset: int = 0) -> Token:
         idx = self.pos + offset
@@ -360,7 +361,9 @@ class _Parser:
             if self._peek().kind == ";":
                 self._advance()
                 continue
-            stmts.append(self._parse_statement())
+            stmt = self._parse_statement()
+            self.end_lines[id(stmt)] = self.tokens[self.pos - 1].line
+            stmts.append(stmt)
         return stmts
 
     def _parse_statement(self) -> dict[str, Any]:
@@ -828,6 +831,7 @@ class ParsedVerb:
     lines: dict[int, int]
     paren_nodes: set[int]
     var_spellings: dict[str, set[str]]
+    end_lines: dict[int, int]
 
 
 def parse_moo(code: Sequence[str] | str) -> ParsedVerb:
@@ -840,6 +844,7 @@ def parse_moo(code: Sequence[str] | str) -> ParsedVerb:
         lines=parser.lines,
         paren_nodes=parser.paren_nodes,
         var_spellings=parser.var_spellings,
+        end_lines=parser.end_lines,
     )
 
 

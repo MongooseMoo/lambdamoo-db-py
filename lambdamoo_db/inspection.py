@@ -348,6 +348,11 @@ def object_heads(db: MooDatabase) -> Iterator[MooObject]:
     return db.object_heads() if isinstance(db, LazyDatabase) else all_objects(db)
 
 
+def objects_with_programs(db: MooDatabase) -> list[MooObject]:
+    """Every object in number order, for its verb code; an indexed dump leaves out those without any."""
+    return db.objects_with_programs() if isinstance(db, LazyDatabase) else list(all_objects(db))
+
+
 @attrs.frozen
 class GrepHit:
     obj: MooObject
@@ -399,7 +404,7 @@ def grep_verbs(db: MooDatabase, pattern: re.Pattern[str], objs: list[MooObject] 
     owner. Missing owners never satisfy wizard_owned.
     """
     if objs is None:
-        objs = db.objects_with_programs() if isinstance(db, LazyDatabase) else list(all_objects(db))
+        objs = objects_with_programs(db)
     wizard_ids = {o.id for o in object_heads(db) if o.flags & ObjectFlags.WIZARD} if wizard_owned else set()
     seen = set()
     for o in objs:

@@ -72,6 +72,7 @@ the traversal with a lookup error; no expressions or verbs are evaluated.
 | `prop SPEC... [--full]` | effective property values as MOO literals, naming the definer when inherited |
 | `grep PATTERN [-o REF] [-i] [-F] [-l] [-C N]` | Python regex over all verb code; `-o` limits to objects, `-l` lists verbs once, `-C` adds context |
 | `added OLD [PATTERN] [-i] [-F] [-l]` | added or replaced verb code lines relative to OLD; optional Python regex, `-F` for literal text, `-l` for counts per verb |
+| `duplicates [REF\|REF:VERB]... [--any-literals] [--min-size N] [--skip GLOB]... [--source] [--limit N] [--format text\|json]` | runs of statements that occur more than once in the verb code, whatever their variables are called; with REF, only runs with a copy there |
 | `audit [OLD] [--rules FILE] [-o REF [--descendants]] [--existing] [--author TEXT] [--since YYYY-MM-DD] [--check NAME]... [--format text\|json]` | static code-quality and design-rule audit over verb changes between OLD and `--db` (or directly over `--db`); built-in MOO checks (`raw-refs`, `catches`, `docstrings`, `security`, `duplicates`) plus declarative JSON rules (`line_rules`, `verb_rules`, `boundary_rules`, `object_rules`) |
 | `find TEXT` | objects whose name or `$name` contains TEXT |
 | `find --verb NAME` | objects defining a verb that a call to NAME would match, waif class verbs (stored as `:NAME`) included |
@@ -493,6 +494,29 @@ those.
 Without `-o`, both dumps are parsed whole even when they have an offset index:
 the index records where each object and verb program is, not which objects
 define properties. With `-o`, only those objects and their ancestors are read.
+
+### Repeated code
+
+```bash
+moodb --db world.db duplicates --skip 'test_*'                   # the runs repeating the most code first
+moodb --db world.db duplicates '$cloth' '$thing:moveto'          # where else is code from here?
+moodb --db world.db duplicates --any-literals --source           # copies that also differ in strings or numbers
+moodb --db world.db duplicates --limit 0                         # only how many there are
+```
+
+`duplicates` parses every verb and reports runs of one or more neighbouring
+statements, with everything nested in them, that occur at least twice. Copies match
+when one renaming of their variables, the same throughout the run, makes them equal.
+Comments, layout and case don't count. Property, verb and function names do, and so
+do `this`, `player` and the other variables the server sets.
+
+`--any-literals` also matches copies whose strings, numbers or object numbers differ
+and prints the values on `differs:` lines: these would be the arguments of a shared verb.
+
+A run is left out when all its copies extend by the same statement or lie inside the
+copies of one larger run. Code inserted into the middle of a copy splits it in two.
+`--min-size` counts syntax nodes. On a database of 40,225 verbs the command takes
+about 50 seconds.
 
 ### Auditing verb code with declarative rules
 
