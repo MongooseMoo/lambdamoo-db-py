@@ -36,7 +36,6 @@ To run it before it is merged, in this worktree, with the main checkout's enviro
 
 - A table written out line by line repeated at every length and filled the top 30 places. A run that overlaps its own copy is now reported only at its shortest length.
 - `moodb audit` has its own "duplicates" check: exact text of whole added verbs. It is unchanged.
-
 - `object_heads` gives objects without verb code; `objects_with_programs` is the one to search code with.
 - The worktree has no `uv.lock` (untracked in the main checkout), so `uv run --frozen` fails here.
 
