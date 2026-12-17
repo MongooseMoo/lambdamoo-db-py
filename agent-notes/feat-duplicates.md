@@ -15,7 +15,11 @@ Dump 2026-12-17T0609, 40,225 verbs, 947,234 lines, all parse. Runs of size 40 or
 - Equal apart from variable names: 3,236 with tests, 1,104 without verbs named test_, prop_, property_, _property_, sm_, fixture_ or bench_.
 - `--any-literals` without those verbs: 1,497.
 
-Largest finds outside tests: `$cloth` and `$string` share `dry_to` (125 lines), `soak_from`, `moisture_state`, `partition_moisture` and `prepare_moisture_partition`; `@map` on #410, #2259, #2269; `s*ubst` on #48, #50, #2032; `$evidence_container` seal, breakseal and transfer; `$mud_container`, `$mud_food` and `$mud_drink`; and 13 `step_*` verbs on ten objects that repeat one nine-line "did the plan change" check, differing only in the plan's key.
+Largest finds outside tests: `$cloth` and `$string` share `dry_to` (125 lines), `soak_from`, `moisture_state`, `partition_moisture` and `prepare_moisture_partition`; `@map` on #410, #2259, #2269; `s*ubst` on #48, #50, #2032; `$evidence_container` seal, breakseal and transfer; `$mud_container`, `$mud_food` and `$mud_drink`; and 13 `step_*` verbs on nine objects that repeat one nine-line "did the plan change" check, differing only in the plan's key.
+
+Checked: every reported run and every pair of equal runs against a plain comparison of all pairs, on 150 random sets of programs; the command on the dump above, about 50 seconds a scan.
+
+To run it before it is merged, in this worktree, with the main checkout's environment: `PYTHONPATH=. ../lambdamoo-db-py/.venv/Scripts/python.exe -c "from lambdamoo_db.cli import moodb; moodb()" --db DUMP duplicates`.
 
 ## Decisions and why
 
@@ -32,6 +36,9 @@ Largest finds outside tests: `$cloth` and `$string` share `dry_to` (125 lines), 
 
 - A table written out line by line repeated at every length and filled the top 30 places. A run that overlaps its own copy is now reported only at its shortest length.
 - `moodb audit` has its own "duplicates" check: exact text of whole added verbs. It is unchanged.
+
+- `object_heads` gives objects without verb code; `objects_with_programs` is the one to search code with.
+- The worktree has no `uv.lock` (untracked in the main checkout), so `uv run --frozen` fails here.
 
 ## Next step
 
