@@ -41,4 +41,8 @@ To run it before it is merged, in this worktree, with the main checkout's enviro
 
 ## Next step
 
-Push and PR when Q says. Open: a live check (`$linter` telling whoever saves a verb that the same run already exists elsewhere). That needs a stored index of statement hashes in the MOO, kept current on every save. Not designed, not ordered.
+Merged to main and pushed on Q's word ("merge it to our main and push it", 2026-12-17). Main's tests had failed since 2026-12-11 in `test_split.py`: its digest sorted Windows paths without case. Fixed here by sorting on name parts.
+
+Grouped by the objects that share code, the findings that look most worth fixing: `$cloth` with `$string`; `$mud_container`, `$mud_food`, `$mud_drink`, `$mud_light`, `$mud_wearable` and #129950, whose shared parent #129128 could hold `description` and `room_description`; `$github_fo` (25 verbs); `*_browser_candidate` on `$notifications` and `$away`, which no other code names. 36 verbs copy the verb they override.
+
+Open: a live check (`$linter` telling whoever saves a verb that the same run already exists elsewhere). That needs a stored index of statement hashes in the MOO, kept current on every save. Not designed, not ordered.

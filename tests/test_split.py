@@ -107,17 +107,18 @@ def test_line_endings_are_preserved(tmp_path, ending):
 # the CLI's summary line and a digest of every file it wrote, names and bytes.
 PREVIOUS_SPLIT_OUTPUT = {
     "TypedMapKeys.db": ("split ok: 14 pieces, 14 written, 0 unchanged, 0 removed\n",
-                        "8bab27227098379ce726a66d54cc02585d1242fa9997d8eec2bbb30b9a4a0c91"),
+                        "fb3dd5325eee90633187614bfab1014b8c96315618686e50e579a0564a58a978"),
     "toastcore.db": ("split ok: 245 pieces, 245 written, 0 unchanged, 0 removed\n",
-                     "4d3371328910da349b2188d124f024bf92d788c9737673078b78db8666573af9"),
+                     "0191688686f48653a6c7a045fe15538b403659c9c0a15fcf369cf11c88710ec3"),
     "toast2.db": ("split ok: 247 pieces, 247 written, 0 unchanged, 0 removed\n",
-                  "2b2b5b4e2326822c7fba6a50cd1d815d07051d6bc3c3f8585925543a10616a0a"),
+                  "c1b91a0dfcda16ffb4ef95d26f5d5f1cc17b7f1da93423ba7315ab90ec5a4ad4"),
 }
 
 
 def _tree_digest(root):
     digest = hashlib.sha256()
-    for path in sorted(p for p in root.rglob("*") if p.is_file()):
+    # By name parts: Windows paths compare without case, so sorting the paths gave each system its own digest.
+    for path in sorted((p for p in root.rglob("*") if p.is_file()), key=lambda p: p.relative_to(root).parts):
         digest.update(path.relative_to(root).as_posix().encode() + b"\0")
         digest.update(hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()
