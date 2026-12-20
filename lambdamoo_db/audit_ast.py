@@ -686,7 +686,22 @@ def evaluate_verb_ast_rules(
         has_cet_or_wiz = False
         has_wiz_prop = False
         has_this_pin = False
+        # set_task_perms(caller_perms() | player | this.owner) before any sink covers builtin
+        # and $sys sinks, never a this:verb sink, which runs as its own owner.
+        has_perm_drop = False
+        has_method_sink = False
         cet_line = 1
+
+        def _is_perm_drop_arg(node: dict[str, Any]) -> bool:
+            if node.get("type") == "call" and node["function"].lower() == "caller_perms":
+                return True
+            if _is_var(node, "player"):
+                return True
+            return (
+                node.get("type") == "prop"
+                and _is_var(node["object"], "this")
+                and (_is_lit_str(node["property"]) or "").lower() == "owner"
+            )
 
         def _is_cet_cmp(node: dict[str, Any], ops: tuple[str, ...]) -> bool:
             if node.get("type") != "binary" or node["op"] not in ops:
@@ -699,10 +714,21 @@ def evaluate_verb_ast_rules(
             nt = n.get("type")
             if nt == "call" and n["function"].lower() in fertile_sinks:
                 has_priv_sink = True
+            elif (
+                nt == "call"
+                and n["function"].lower() == "set_task_perms"
+                and not has_priv_sink
+                and len(n["args"]) == 1
+                and _is_perm_drop_arg(n["args"][0])
+            ):
+                has_perm_drop = True
             elif nt == "verb_call":
                 vnm = (_is_lit_str(n["verb"]) or "").lower()
                 vsp = (_is_sys_prop(n["object"]) or "").lower()
-                if vnm in ctx.priv_method_sinks or (vsp in ctx.priv_sys_verb_sinks and vnm in ctx.priv_sys_verb_sinks[vsp]):
+                if vnm in ctx.priv_method_sinks:
+                    has_priv_sink = True
+                    has_method_sink = True
+                elif vsp in ctx.priv_sys_verb_sinks and vnm in ctx.priv_sys_verb_sinks[vsp]:
                     has_priv_sink = True
             elif nt == "prop" and (_is_lit_str(n["property"]) or "").lower() == "wizard":
                 has_wiz_prop = True
@@ -722,7 +748,13 @@ def evaluate_verb_ast_rules(
                         oth = n["rhs"] if l_th else n["lhs"]
                         if _is_sys_prop(oth) or (oth.get("type") == "literal" and isinstance(oth.get("value"), ObjNum)) or (op == "in" and oth.get("type") == "list"):
                             has_this_pin = True
-        if has_priv_sink and has_cet and not has_this_pin and (not has_wiz_prop or has_cet_or_wiz):
+        if (
+            has_priv_sink
+            and has_cet
+            and not has_this_pin
+            and (not has_wiz_prop or has_cet_or_wiz)
+            and not (has_perm_drop and not has_method_sink)
+        ):
             emit("fertile-caller-eq-this", cet_line, "fertile wizard +x verb guards privileged sink with caller == this without pinning this == $<ref>")
 
     # unreachable-after-return

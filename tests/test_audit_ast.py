@@ -380,6 +380,20 @@ def test_six_new_ast_rules_and_v2_builtin_dedup():
         ["{who} = args;", "caller == this || raise(E_PERM);", "this:login_as_player(who);"],
         is_wizard_verb=True, is_fertile=False,
     )
+    # A permission drop before builtin sinks leaves a child's owner only their own powers.
+    assert "fertile-caller-eq-this" not in _hit_ids(
+        ["caller == this || raise(E_PERM);", "set_task_perms(this.owner);", "move(this, player);"],
+        is_wizard_verb=True, is_fertile=True,
+    )
+    assert "fertile-caller-eq-this" in _hit_ids(
+        ["caller == this || raise(E_PERM);", "move(this, player);", "set_task_perms(this.owner);"],
+        is_wizard_verb=True, is_fertile=True,
+    )
+    # A this:verb sink runs as its own owner and passes caller == this again.
+    assert "fertile-caller-eq-this" in _hit_ids(
+        ["caller == this || raise(E_PERM);", "set_task_perms(caller_perms());", "this:login_as_player(player);"],
+        is_wizard_verb=True, is_fertile=True,
+    )
 
     # 3. wiz-privileged-verb-sink (catches both +x and -x cmds, skips guarded)
     assert "wiz-privileged-verb-sink" in _hit_ids(
