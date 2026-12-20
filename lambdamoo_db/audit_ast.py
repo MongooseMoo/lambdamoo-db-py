@@ -1114,7 +1114,13 @@ def evaluate_verb_ast_rules(
         # index rules
         if t == "index":
             base = n["base"]
-            if base.get("type") == "call" and base["function"].lower() == "decode_binary" and _is_lit_num(n["index"]) == 1:
+            if (
+                base.get("type") == "call"
+                and base["function"].lower() == "decode_binary"
+                and _is_lit_num(n["index"]) == 1
+                # decode_binary(s, fully) with a true `fully` returns every byte as an INT, so [1] is the first byte.
+                and (len(base["args"]) < 2 or (base["args"][1].get("type") == "literal" and not base["args"][1].get("value")))
+            ):
                 emit("decode-binary-index-1", line_no, "decode_binary(...)[1] assumes single element")
             idx = n["index"]
             if not is_test and idx.get("type") == "call" and idx["function"].lower() == "random" and len(idx["args"]) == 1:

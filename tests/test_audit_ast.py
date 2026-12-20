@@ -86,6 +86,8 @@ def test_tier1_ast_rules_true_positives_and_negatives():
 
     # decode-binary-index-1
     assert "decode-binary-index-1" in _hit_ids(["return decode_binary(s)[1];"])
+    assert "decode-binary-index-1" in _hit_ids(["return decode_binary(s, 0)[1];"])
+    assert "decode-binary-index-1" not in _hit_ids(["return decode_binary(s, 1)[1];"])
 
     # say-action-fifth-arg
     assert "say-action-fifth-arg" in _hit_ids(['$you:say_action("hi", player, this, room, target);'])
