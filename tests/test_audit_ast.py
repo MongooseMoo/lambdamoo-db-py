@@ -61,6 +61,11 @@ def test_tier1_ast_rules_true_positives_and_negatives():
     assert "falsy-obj-cond" in _hit_ids(["if (!iobj)", "  return 0;", "endif"])
     assert "falsy-obj-cond" not in _hit_ids(["return ok && this;"])
     assert "falsy-obj-cond" not in _hit_ids(["owner = opt || player;"])
+    # on a primitive prototype ($list_proto, $str_proto, $map_proto) `this` is the LIST/STR/MAP itself
+    assert "falsy-obj-cond" in _hit_ids(["if (this)", "  return 1;", "endif"])
+    proto_ctx = AuditContext()
+    proto_ctx.sys_names_by_oid = {2341: "list_proto"}
+    assert "falsy-obj-cond" not in _hit_ids(["if (this)", "  return 1;", "endif"], oid=2341, ctx=proto_ctx)
 
     # falsy-waif-cond
     assert "falsy-waif-cond" in _hit_ids(["w = new_waif();", "if (w)", "  return 1;", "endif"])

@@ -618,6 +618,9 @@ def evaluate_verb_ast_rules(
 
     need_types = bool(enabled_ids & {"falsy-obj-cond", "falsy-waif-cond", "map-get-one-arg-typed"})
     pure_obj, pure_waif, pure_map = _infer_local_types(ast, ctx.sys_obj_props) if need_types else (set(), set(), set())
+    if ctx.sys_names_by_oid.get(oid, "") in ("list_proto", "str_proto", "map_proto"):
+        # On a primitive prototype, `this` is the LIST, STR or MAP the verb was called on.
+        pure_obj.discard("this")
 
     # Docstring counts
     doc_cnt = _leading_docstring_count(ast)
