@@ -192,7 +192,7 @@ def _validate_section_rule(section: str, item: Mapping[str, Any]) -> None:
         if item.get("states") is not None and not isinstance(item["states"], list):
             raise AuditRuleError(f"object_rule {rid!r}: states must be a list")
     elif section == "ast_rules":
-        if rid not in KNOWN_AST_RULE_IDS:
+        if rid not in KNOWN_AST_RULE_IDS and "moodb" in item.get("surfaces", ["moodb"]):
             raise AuditRuleError(f"unknown ast_rule id: {rid!r}")
         if item.get("severity", "warn") not in ("error", "warn", "info", "metric"):
             raise AuditRuleError(f"ast_rule {rid!r}: invalid severity {item.get('severity')!r}")
@@ -201,7 +201,7 @@ def _validate_section_rule(section: str, item: Mapping[str, Any]) -> None:
         if "surfaces" in item and not isinstance(item["surfaces"], list):
             raise AuditRuleError(f"ast_rule {rid!r}: surfaces must be a list")
     elif section == "meta_rules":
-        if rid not in KNOWN_META_RULE_IDS:
+        if rid not in KNOWN_META_RULE_IDS and "moodb" in item.get("surfaces", ["moodb"]):
             raise AuditRuleError(f"unknown meta_rule id: {rid!r}")
         if item.get("severity", "warn") not in ("error", "warn", "info", "metric"):
             raise AuditRuleError(f"meta_rule {rid!r}: invalid severity {item.get('severity')!r}")
