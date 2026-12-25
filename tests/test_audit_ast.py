@@ -228,6 +228,14 @@ def test_validate_rules_rejects_unknown_v2_ids():
         validate_rules({"version": 99})
 
 
+def test_validate_rules_accepts_rules_meant_for_another_surface():
+    for section in ("ast_rules", "meta_rules"):
+        rule = {"id": "only-in-the-moo", "severity": "warn", "surfaces": ["mcp"]}
+        assert validate_rules({"version": 2, section: [rule]})[section] == [rule]
+        with pytest.raises(AuditRuleError):
+            validate_rules({"version": 2, section: [{**rule, "surfaces": ["moodb", "mcp"]}]})
+
+
 def test_loads_ops_mongoose_audit_rules_if_present():
     ops_rules = Path(r"C:\Users\Q\projects\mongoose\ops\files\mongoose-audit-rules.json")
     if not ops_rules.exists():
